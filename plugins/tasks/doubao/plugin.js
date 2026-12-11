@@ -303,7 +303,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.4.0",
+  version: "1.4.1",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -772,6 +772,18 @@ export const native = {
     const statusMap = { NOT_START: "queued", SUBMITTED: "queued", QUEUED: "queued", IN_PROGRESS: "running", SUCCESS: "succeeded", FAILURE: "failed" };
     const data = task.data && typeof task.data === "object" && !Array.isArray(task.data) ? task.data : {};
     const output = Object.assign({}, data, { id: task.task_id });
+    // Ark's media links expire and name the upstream, so the reply carries the
+    // gateway's signed artifact addresses instead and drops a link it has none for.
+    if (data.content && typeof data.content === "object" && !Array.isArray(data.content)) {
+      const artifacts = ctx.artifacts || {};
+      const content = Object.assign({}, data.content);
+      for (const [field, key] of [["video_url", "video"], ["last_frame_url", "last_frame"]]) {
+        if (!(field in content)) continue;
+        if (artifacts[key] && artifacts[key].url) content[field] = artifacts[key].url;
+        else delete content[field];
+      }
+      output.content = content;
+    }
     if (typeof output.status !== "string") output.status = statusMap[task.status] || "queued";
     if (task.status === "FAILURE" && (output.status === "queued" || output.status === "running")) {
       output.status = "failed";
@@ -1015,12 +1027,31 @@ export function buildContentRequest(ctx) {
     });
     url = index >= 0 ? trimmed(entries[index].url) : "";
   } else {
-    const content = data.content || {};
+    // Ark's links expire (24 hours on Volcengine, minutes on some compatible
+    // gateways) while the task keeps the link of its last poll, so read the task
+    // again for a current link and keep the stored one when that lookup fails.
+    // ponytail: one lookup per download request (players send several Range
+    // requests); cache the link if an upstream rate-limits task lookups.
+    let content = data.content || {};
+    const taskId = trimmed(ctx.upstreamTaskId);
+    if (taskId) {
+      try {
+        const response = utils.fetch({
+          url: apiRoot(ctx) + "/api/v3/contents/generations/tasks/" + encodeURIComponent(taskId),
+          headers: { Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
+        });
+        const body = response.body;
+        if (response.status === 200 && body && body.status === "succeeded" && body.content && typeof body.content === "object") content = body.content;
+      } catch (e) {
+        // The stored link may still be valid.
+      }
+    }
     const urls = { video: content.video_url, last_frame: content.last_frame_url };
     url = trimmed(urls[ctx.artifactKey]);
   }
   if (!url) throw new Error("artifact_not_found");
-  return { url: url, method: ctx.clientRequest.method, credentialless: true };
+  // Signed links may answer only GET; the host sends a HEAD client the headers alone.
+  return { url: url, method: "GET", credentialless: true };
 }
 
 export function extractUsageOnComplete(task, taskResult, body) {
@@ -1219,6 +1250,18 @@ const legacyRenderers = {
   },
 };
 
+// Ark reads the output options from metadata; OpenAI video clients send them at
+// the top level, so take them from there too. A value in metadata wins.
+function videoOutputMetadata(req) {
+  const metadata = req.metadata === undefined ? {} : req.metadata;
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new Error("metadata must be an object");
+  const merged = Object.assign({}, metadata);
+  for (const key of ["resolution", "ratio"]) {
+    if (req[key] !== undefined && merged[key] === undefined) merged[key] = req[key];
+  }
+  return merged;
+}
+
 protocols.openai_video = {
   decodeRequest: function (ctx) {
     if (!ctx.body || (ctx.body.kind !== "json" && ctx.body.kind !== "multipart")) throw new Error("JSON or multipart body required");
@@ -1233,6 +1276,7 @@ protocols.openai_video = {
       delete requestBody.vendorBody;
       // buildSubmitRequest reads seconds; duration is accepted as its alias.
       if (seconds !== undefined) requestBody.seconds = seconds;
+      requestBody.metadata = videoOutputMetadata(req);
       return {
         kind: "submit",
         model: ctx.model,
@@ -1261,6 +1305,7 @@ protocols.openai_video = {
       req.metadata = parsed;
     }
     if ((ctx.body.files || []).length) throw new Error("Doubao requires image and video references to be URLs inside metadata.content");
+    req.metadata = videoOutputMetadata(req);
     if (req.seconds !== undefined) req.seconds = Number(req.seconds);
     else if (req.duration !== undefined) req.seconds = Number(req.duration);
     const seconds = req.seconds === undefined ? req.duration : req.seconds;

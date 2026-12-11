@@ -2,6 +2,7 @@ package plugins_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -1131,6 +1132,58 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 		descriptor, err := call([]string{"buildSubmitRequest"}, map[string]any{"model": seedance, "upstreamModel": seedance, "requestBody": intent["requestBody"], "baseUrl": doubaoBaseURL, "apiKey": "key"})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"model": seedance, "content": []any{map[string]any{"type": "text", "text": "a cat"}}}, descriptor["body"])
+	})
+
+	t.Run("/v1/videos takes output options at the top level", func(t *testing.T) {
+		submitBody := func(request map[string]any) map[string]any {
+			intent, err := call([]string{"protocols", "openai_video", "decodeRequest"}, map[string]any{"model": seedance, "body": map[string]any{"kind": "json", "value": request}})
+			require.NoError(t, err)
+			descriptor, err := call([]string{"buildSubmitRequest"}, map[string]any{"model": seedance, "upstreamModel": seedance, "requestBody": intent["requestBody"], "baseUrl": doubaoBaseURL, "apiKey": "key"})
+			require.NoError(t, err)
+			return descriptor["body"].(map[string]any)
+		}
+		body := submitBody(map[string]any{"model": seedance, "prompt": "a cat", "resolution": "720p", "ratio": "16:9"})
+		assert.Equal(t, "720p", body["resolution"])
+		assert.Equal(t, "16:9", body["ratio"])
+		body = submitBody(map[string]any{"model": seedance, "prompt": "a cat", "resolution": "1080p", "metadata": map[string]any{"resolution": "480p"}})
+		assert.Equal(t, "480p", body["resolution"], "metadata wins")
+		_, err := call([]string{"protocols", "openai_video", "decodeRequest"}, map[string]any{"model": seedance, "body": map[string]any{"kind": "json", "value": map[string]any{"model": seedance, "prompt": "a cat", "metadata": "x"}}})
+		require.ErrorContains(t, err, "metadata must be an object")
+	})
+
+	// Ark-compatible gateways sign video links for minutes; the task keeps the
+	// link of its last poll, so a download reads the task again.
+	t.Run("video downloads use a current link", func(t *testing.T) {
+		stored := map[string]any{"status": "succeeded", "content": map[string]any{"video_url": "https://cdn.example/stale.mp4"}}
+		contentContext := map[string]any{"artifactKey": "video", "upstreamTaskId": "cgt-1", "baseUrl": doubaoBaseURL, "apiKey": "key", "data": stored, "clientRequest": map[string]any{"method": "HEAD"}}
+		var fetched jsplugin.FetchRequest
+		fresh := jsplugin.WithFetcher(t.Context(), func(_ context.Context, request jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+			fetched = request
+			return jsplugin.FetchResponse{Status: 200, Body: []byte(`{"id":"cgt-1","status":"succeeded","content":{"video_url":"https://cdn.example/fresh.mp4"}}`)}, nil
+		})
+		value, err := plugin.Engine.Call(fresh, "buildContentRequest", contentContext)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"url": "https://cdn.example/fresh.mp4", "method": "GET", "credentialless": true}, alibabaObject(t, value))
+		assert.Equal(t, doubaoBaseURL+"/api/v3/contents/generations/tasks/cgt-1", fetched.URL)
+		assert.Equal(t, "Bearer key", fetched.Headers["Authorization"])
+
+		gone := jsplugin.WithFetcher(t.Context(), func(context.Context, jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+			return jsplugin.FetchResponse{Status: 404, Body: []byte(`{"error":{"message":"Not found"}}`)}, nil
+		})
+		for name, ctx := range map[string]context.Context{"failed lookup": gone, "no fetch": t.Context()} {
+			value, err = plugin.Engine.Call(ctx, "buildContentRequest", contentContext)
+			require.NoError(t, err, name)
+			assert.Equal(t, "https://cdn.example/stale.mp4", alibabaObject(t, value)["url"], name)
+		}
+	})
+
+	t.Run("native query replies serve gateway artifact addresses", func(t *testing.T) {
+		task := map[string]any{"task_id": "task_pub", "status": "SUCCESS", "data": map[string]any{"id": "task_pub", "status": "succeeded",
+			"content": map[string]any{"video_url": "https://upstream.example/v.mp4", "last_frame_url": "https://upstream.example/f.png", "resolution": "720p"}}}
+		gatewayURL := "https://gateway.example/v1/tasks/task_pub/artifacts/video/content?access=a"
+		reply, err := call([]string{"native", "taskStatus"}, map[string]any{"artifacts": map[string]any{"video": map[string]any{"key": "video", "type": "video", "url": gatewayURL}}}, task)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"video_url": gatewayURL, "resolution": "720p"}, reply["content"], "a link without a gateway address is dropped")
 	})
 
 	t.Run("query replies", func(t *testing.T) {
