@@ -121,7 +121,7 @@ func TestVendorRulesOptionDrivesPricingAndRestoresDefaults(t *testing.T) {
 	InvalidatePricingCache()
 	name, _ = vendorOf("gpt-5")
 	require.Equal(t, "Stale", name)
-	loadOptionsFromDatabase() // must invalidate pricing by itself when rules change
+	require.NoError(t, LoadOptionsFromDatabase()) // must invalidate pricing by itself when rules change
 	name, _ = vendorOf("gpt-5")
 	assert.Equal(t, "OpenAI", name)
 }

@@ -40,6 +40,9 @@ type ErrorCode string
 const (
 	ErrorCodeInvalidRequest         ErrorCode = "invalid_request"
 	ErrorCodeSensitiveWordsDetected ErrorCode = "sensitive_words_detected"
+	ErrorCodeRequestRejected        ErrorCode = "request_rejected"
+	ErrorCodeRequestPluginFailed    ErrorCode = "request_plugin_failed"
+	ErrorCodeResponseRejected       ErrorCode = "response_rejected"
 	ErrorCodeViolationFeeGrokCSAM   ErrorCode = "violation_fee.grok.csam"
 
 	// new api error
@@ -147,6 +150,17 @@ func (e *NewAPIError) ErrorWithStatusCode() string {
 
 // MaskSensitiveError masks the upstream addresses of the channel that produced
 // the error in the error text; see kitutil.MaskSensitiveInfo.
+// keepsMessage reports errors whose text new-api or an admin-authored request
+// plugin wrote itself, which carries no upstream detail to mask: a rejection
+// code such as "blocked.upstream" would otherwise read as a host name.
+func (e *NewAPIError) keepsMessage() bool {
+	switch e.errorCode {
+	case ErrorCodeCountTokenFailed, ErrorCodeRequestRejected, ErrorCodeResponseRejected:
+		return true
+	}
+	return false
+}
+
 func (e *NewAPIError) MaskSensitiveError(upstreamURLs ...string) string {
 	if e == nil {
 		return ""
@@ -155,7 +169,7 @@ func (e *NewAPIError) MaskSensitiveError(upstreamURLs ...string) string {
 		return string(e.errorCode)
 	}
 	errStr := e.Err.Error()
-	if e.errorCode == ErrorCodeCountTokenFailed {
+	if e.keepsMessage() {
 		return errStr
 	}
 	return kitutil.MaskSensitiveInfo(errStr, upstreamURLs...)
@@ -205,7 +219,7 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 			Code:    e.errorCode,
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
+	if !e.keepsMessage() {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
 	}
 	if result.Message == "" {
@@ -235,7 +249,7 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			Type:    string(e.errorType),
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
+	if !e.keepsMessage() {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
 	}
 	if result.Message == "" {
